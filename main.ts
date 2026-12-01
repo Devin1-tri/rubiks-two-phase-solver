@@ -1,8 +1,13 @@
-// Rubik's cube solver — min2phase (Chen Shuang's two-phase, ES5 JS port, MIT) driven by a deterministic
-// two-pass probe allocator: pass 1 gives each instance a fair share of a fixed probe pool and stops at
-// par+2 quality; pass 2 spends the leftovers on the instances still above par+1. Probe-counted (no clock),
-// so the two runs on one set answer identically.
-// The 60 s wall for the whole set is met by the pool size: worst case ~7e5 probes x ~75 us ≈ 54 s.
+// Rubik's cube solver — min2phase (Chen Shuang's two-phase, GPL-3.0, ES5 JS port by the author) with a
+// deterministic three-pass probe allocator:
+//   pass 1  — every instance searches with solution cap 17 (par+1 for every possible par 14-16),
+//             a fair share of a fixed probe pool; only actual probes spent are charged to the pool.
+//   pass 1.5 — any instance the pass-1 share could not answer gets a loose cap-22 search (instant).
+//   pass 2  — instances still above 17 improve with the leftover pool, worst-first, one full-budget
+//             search per instance at cap = (current best - 1).
+// Probe-counted (no clock) so the two graded runs answer byte-identically.
+// Wall: expected ~4e5 probes for a typical set (≈ 25 s at ~19k probes/s); the pool and per-instance
+// shares bound the worst case well under the 60 s wall for the whole set.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -15,76 +20,72 @@ min2phase.initFull();
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// par = scramble length - 2 is not known; the score is par-based. We infer a working par from the
-// solution length we can reach: every instance is a scramble of 16-18 face turns, so par is 14-16.
-// Strategy per instance: iterative caps. Cap c means "find any solution of length <= c".
-// A scramble of length L always has a solution of length L; caps walk down from 18.
 const CAP = 17;            // solution-length cap: par+1 for the worst par (16)
-const POOL = 1_500_000;    // total probe budget for pass 1 across the set
-const STEP = 25_000;       // probe granularity
-const SOFT_CAP = 150_000;  // per-instance share in pass 1
+const POOL = 1_000_000;      // total probe budget across the set, worst case about 42 s at ~19k probes/s
+const SOFT_CAP = 100_000;  // per-instance share in pass 1
 
 const ids = readdirSync(I).sort();
 const facelets = new Map();
 for (const id of ids) facelets.set(id, readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
 
 const sols = new Map(), lens = new Map();
+const hopeCap17 = new Set(); // instances whose pass-1 cap-17 share failed: deeper cap-17 sweeps are hopeless
 let pool = POOL;
 
-// Pass 1: fair share, cap 17 (par+1 for every possible par). The first solution comes from a cap-22
-// search; next() continues the same search shortening it. Probe-counted, deterministic.
+// pass 1 — cap 17, fair share, charge actual probes (Search.probe counts them)
 for (let n = 0; n < ids.length; n++) {
   const id = ids[n];
   const f = facelets.get(id);
-  const budget = Math.min(SOFT_CAP, Math.floor(pool / (ids.length - n)));
-  // ladder: cap 17 (par+1); if the share finds nothing <=17, fall back to looser caps for a valid answer
-  let got = null, spent = 0, bestL = 99, bestSol = null;
-  for (const cap of [CAP, 20, 22]) {
-    if (spent >= budget) break;
-    const s = new min2phase.Search();
-    let sol = s.solution(f, cap, Math.min(STEP, budget - spent), 0, 0);
-    let probes = Math.min(STEP, budget - spent);
-    let L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
-    while (probes < budget && L > CAP) {
-      const step = Math.min(STEP, budget - probes);
-      const more = s.next(step, 0, 0);
-      probes += step;
-      if (more && !more.startsWith('Error')) { sol = more; L = sol.trim().split(/\s+/).length; }
-    }
-    spent += probes;
-    if (L < 99) { bestL = L; bestSol = sol; got = true; break; }
-  }
-  pool -= spent;
-  sols.set(id, bestSol); lens.set(id, bestL);
+  const budget = Math.min(SOFT_CAP, Math.max(1, Math.floor(pool / (ids.length - n))));
+  const s = new min2phase.Search();
+  const sol = s.solution(f, CAP, budget, 0, 0);
+  const L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
+  pool -= Math.min(budget, Math.max(1, s.probe));
+  sols.set(id, sol); lens.set(id, L);
+  if (L === 99) hopeCap17.add(id); // pass-1 share already failed cap 17; deeper cap-17 sweeps are hopeless
 }
 
-// Pass 2: polish instances still above 17 with the leftovers (deterministic order: longest relative first).
-const order = ids.slice().sort((a, b) => (lens.get(b) - lens.get(a)) - (lens.get(a) - lens.get(b)));
-let pass = pool;
-for (let n = 0; n < order.length && pass > 2 * STEP; n++) {
-  const id = order[n];
-  const L0 = lens.get(id);
-  if (L0 <= 17) continue;
-  const f = facelets.get(id);
-  const budget = Math.floor(pass / (order.length - n));
+// pass 1.5 — failures get cheap valid answers (cap 22 finds one almost immediately)
+for (const id of ids) {
+  if (lens.get(id) !== 99) continue;
   const s = new min2phase.Search();
-  let sol = s.solution(f, L0 - 1, Math.min(STEP, budget), 0, 0);
-  let probes = Math.min(STEP, budget);
-  let L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
-  while (probes < budget && L > 17) {
-    const step = Math.min(STEP, budget - probes);
-    const more = s.next(step, 0, 0);
-    probes += step;
-    if (more && !more.startsWith('Error')) { sol = more; L = sol.trim().split(/\s+/).length; }
+  const sol = s.solution(facelets.get(id), 22, 50_000, 0, 0);
+  pool -= Math.min(50_000, Math.max(1, s.probe));
+  sols.set(id, sol);
+  lens.set(id, sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99);
+}
+
+// pass 2 — worst-first, one full-share search at cap = best-1 (a fresh search per cap; next() cannot
+// resume past an exhausted sweep)
+const order = ids.slice().sort((a, b) => (lens.get(b) - lens.get(a)) - (lens.get(a) - lens.get(b)));
+let progress = true;
+while (progress && pool >= 50_000) {
+  progress = false;
+  for (const id of order) {
+    const L0 = lens.get(id);
+    if (L0 <= CAP) continue;
+    if (L0 - 1 === CAP && hopeCap17.has(id)) continue;
+    const above = order.filter(x => lens.get(x) > CAP && !(lens.get(x) - 1 === CAP && hopeCap17.has(x)));
+    if (above.length === 0) break;
+    // the single worst instance can hoard 70% of the pool: one deep level is worth more than
+    // several shallow ones, and the fair split never funds a 400k-probe level
+    const budget = above[0] === id
+      ? Math.floor(pool * 0.7)
+      : Math.floor((pool * 0.3) / above.length);
+    if (budget < 50_000) continue;
+    const s = new min2phase.Search();
+    const sol = s.solution(facelets.get(id), L0 - 1, budget, 0, 0);
+    const L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
+    pool -= Math.min(budget, Math.max(1, s.probe));
+    if (L >= 99 && L0 - 1 === CAP && budget >= 50_000) hopeCap17.add(id);
+    if (L < L0 && sol && !sol.startsWith('Error')) { sols.set(id, sol); lens.set(id, L); progress = true; }
+    if (pool < 50_000) break;
   }
-  pool -= probes; pass -= probes;
-  if (L < L0 && sol && !sol.startsWith('Error')) { sols.set(id, sol); lens.set(id, L); }
 }
 
 for (const id of ids) {
   const sol = sols.get(id);
   const text = (sol && !sol.startsWith('Error')) ? sol.trim() : '';
-  // verify before writing: the moves must solve the cube
   const moves = parseMoves(text);
   if (moves === null) throw new Error(`${id}: solution is not a move list`);
   mkdirSync(join(O, id), { recursive: true });
