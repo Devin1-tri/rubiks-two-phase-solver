@@ -37,18 +37,25 @@ for (let n = 0; n < ids.length; n++) {
   const id = ids[n];
   const f = facelets.get(id);
   const budget = Math.min(SOFT_CAP, Math.floor(pool / (ids.length - n)));
-  const s = new min2phase.Search();
-  let sol = s.solution(f, CAP, Math.min(STEP, budget), 0, 0);
-  let probes = Math.min(STEP, budget);
-  let L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
-  while (probes < budget && L > CAP) {
-    const step = Math.min(STEP, budget - probes);
-    const more = s.next(step, 0, 0);
-    probes += step;
-    if (more && !more.startsWith('Error')) { sol = more; L = sol.trim().split(/\s+/).length; }
+  // ladder: cap 17 (par+1); if the share finds nothing <=17, fall back to looser caps for a valid answer
+  let got = null, spent = 0, bestL = 99, bestSol = null;
+  for (const cap of [CAP, 20, 22]) {
+    if (spent >= budget) break;
+    const s = new min2phase.Search();
+    let sol = s.solution(f, cap, Math.min(STEP, budget - spent), 0, 0);
+    let probes = Math.min(STEP, budget - spent);
+    let L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
+    while (probes < budget && L > CAP) {
+      const step = Math.min(STEP, budget - probes);
+      const more = s.next(step, 0, 0);
+      probes += step;
+      if (more && !more.startsWith('Error')) { sol = more; L = sol.trim().split(/\s+/).length; }
+    }
+    spent += probes;
+    if (L < 99) { bestL = L; bestSol = sol; got = true; break; }
   }
-  pool -= probes;
-  sols.set(id, sol); lens.set(id, L);
+  pool -= spent;
+  sols.set(id, bestSol); lens.set(id, bestL);
 }
 
 // Pass 2: polish instances still above 17 with the leftovers (deterministic order: longest relative first).
