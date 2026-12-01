@@ -19,9 +19,10 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // solution length we can reach: every instance is a scramble of 16-18 face turns, so par is 14-16.
 // Strategy per instance: iterative caps. Cap c means "find any solution of length <= c".
 // A scramble of length L always has a solution of length L; caps walk down from 18.
-const POOL = 700_000;      // total probe budget across the set
-const STEP = 20_000;       // probe granularity
-const SOFT_CAP = 150_000;  // per-instance cap in pass 1
+const CAP = 17;            // solution-length cap: par+1 for the worst par (16)
+const POOL = 1_500_000;    // total probe budget for pass 1 across the set
+const STEP = 25_000;       // probe granularity
+const SOFT_CAP = 150_000;  // per-instance share in pass 1
 
 const ids = readdirSync(I).sort();
 const facelets = new Map();
@@ -30,18 +31,17 @@ for (const id of ids) facelets.set(id, readFileSync(join(I, id, 'cube.txt'), 'ut
 const sols = new Map(), lens = new Map();
 let pool = POOL;
 
-// Pass 1: fair share, quality target par+2 where par estimated from the scramble bound:
-// we do not know par; use the observed floor: caps 18 down. Simply search with cap 22 for first sol,
-// then keep improving while len > 16 (par+2 for par 14 worst case) within the fair share.
+// Pass 1: fair share, cap 17 (par+1 for every possible par). The first solution comes from a cap-22
+// search; next() continues the same search shortening it. Probe-counted, deterministic.
 for (let n = 0; n < ids.length; n++) {
   const id = ids[n];
   const f = facelets.get(id);
-  const budget = Math.floor(pool / (ids.length - n));
+  const budget = Math.min(SOFT_CAP, Math.floor(pool / (ids.length - n)));
   const s = new min2phase.Search();
-  let sol = s.solution(f, 22, Math.min(STEP, budget), 0, 0);
+  let sol = s.solution(f, CAP, Math.min(STEP, budget), 0, 0);
   let probes = Math.min(STEP, budget);
   let L = sol && !sol.startsWith('Error') ? sol.trim().split(/\s+/).length : 99;
-  while (probes < budget && L > 16) {
+  while (probes < budget && L > CAP) {
     const step = Math.min(STEP, budget - probes);
     const more = s.next(step, 0, 0);
     probes += step;
